@@ -41,3 +41,27 @@ optional_env:
     description: "Exact authserv-id on your mail server's topmost Authentication-Results header, e.g. mx.google.com (required unless EMAIL_TRUST_FROM_HEADER=true)"
     prompt: "Receiving MTA authserv-id"
     password: false
+  - name: EMAIL_AUTH_MODE
+    description: "Authentication mode: password (default) or xoauth2 (Vault OAuth2 via xmuse-token-proxy)"
+    prompt: "Email auth mode"
+    password: false
+  - name: EMAIL_VAULT_CARD_ID
+    description: "XMuse Vault OAuth2 card ID used when EMAIL_AUTH_MODE=xoauth2"
+    prompt: "Vault card ID"
+    password: false
+  - name: EMAIL_USE_IDLE
+    description: "Enable RFC 2177 IMAP IDLE push notifications (defaults to true in xoauth2 mode, false in password mode)"
+    prompt: "Use IMAP IDLE"
+    password: false
+  - name: EMAIL_IDLE_TIMEOUT
+    description: "Max seconds per IMAP IDLE cycle before DONE/re-entry (default 1500, capped at 1740)"
+    prompt: "IMAP IDLE timeout"
+    password: false
+  - name: EMAIL_PROXY_URL
+    description: "Explicit HTTP CONNECT proxy URL for IMAP/SMTP and OAuth token refresh (e.g. http://xmuse-concord:17890)"
+    prompt: "Email proxy URL"
+    password: false
+  - name: EMAIL_EGRESS_SLOT
+    description: "Concord proxy egress slot port (17890 or 18006..18010; host defaults to XMUSE_CONCORD_HOST=xmuse-concord)"
+    prompt: "Concord egress slot"
+    password: false

@@ -8,10 +8,12 @@ import imaplib
 import logging
 import os
 import re
+import select
 import smtplib
 import socket
 import ssl
 import string
+import time
 import uuid
 from email.header import decode_header
 from email.mime.multipart import MIMEMultipart
@@ -35,6 +37,18 @@ from gateway.config import Platform, PlatformConfig
 from utils import is_truthy_value
 from gateway.platforms._shared import get_scoped_secret as _get_secret, coerce_port, decode_json_list_literal, send_error
 from gateway.platforms.send_targets import StandaloneSendPolicy, regex_stripped_parser
+from .xoauth2 import (
+    ProxiedIMAP4,
+    ProxiedIMAP4_SSL,
+    ProxiedSMTP,
+    ProxiedSMTP_SSL,
+    VaultTokenError,
+    _redact_secret,
+    authenticate_imap_xoauth2,
+    authenticate_smtp_xoauth2,
+    fetch_vault_access_token,
+    resolve_egress_proxy_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +61,11 @@ _AUTOMATED_HEADERS = {"Auto-Submitted": lambda v: v.lower() != "no",
                       "X-Auto-Response-Suppress": lambda v: bool(v), "List-Unsubscribe": lambda v: bool(v)}
 MAX_MESSAGE_LENGTH = 50_000  # Gmail-safe max length per email body
 SMTP_CONNECT_TIMEOUT = 30
+_DEFAULT_IDLE_TIMEOUT = 1500
+_MAX_IDLE_TIMEOUT = 29 * 60  # RFC 2177 / Gmail drops IDLE connections at 29 minutes
+_GMAIL_DEFAULT_IMAP_HOST = "imap.gmail.com"
+_GMAIL_DEFAULT_SMTP_HOST = "smtp.gmail.com"
+_GMAIL_DEFAULT_AUTHSERV_ID = "mx.google.com"
 _TRUTHY = {"true", "1", "yes"}
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 # Charset labels seen in the wild that Python's codec registry doesn't know: "unknown-8bit"/"x-unknown" are
@@ -231,6 +250,9 @@ def check_email_requirements() -> bool:
     Treats blank/whitespace-only values as missing so an abandoned setup that left empty ``EMAIL_*`` keys in
     ``.env`` does not enable the platform (#40715).
     """
+    auth_mode = str(_get_secret("EMAIL_AUTH_MODE", "")).strip().lower()
+    if auth_mode == "xoauth2":
+        return all(_get_secret(name, "").strip() for name in ("EMAIL_ADDRESS", "EMAIL_VAULT_CARD_ID"))
     return all(_get_secret(name, "").strip() for name in ("EMAIL_ADDRESS", "EMAIL_PASSWORD", "EMAIL_IMAP_HOST", "EMAIL_SMTP_HOST"))
 
 
@@ -489,15 +511,28 @@ class EmailAdapter(BasePlatformAdapter):
         tls_verify = lambda env, key: _esecret_bool(env, is_truthy_value(extra.get(key), default=True))
         self._address = setting("EMAIL_ADDRESS", "address").strip()
         self._password = _get_secret("EMAIL_PASSWORD", "")
-        self._imap_host = setting("EMAIL_IMAP_HOST", "imap_host").strip()
+        self._auth_mode = (setting("EMAIL_AUTH_MODE", "auth_mode") or "password").strip().lower()
+        self._vault_card_id = setting("EMAIL_VAULT_CARD_ID", "vault_card_id").strip()
+        self._is_xoauth2 = self._auth_mode == "xoauth2"
+        default_gmail = self._is_xoauth2 and bool(self._vault_card_id)
+        self._imap_host = setting("EMAIL_IMAP_HOST", "imap_host").strip() or (_GMAIL_DEFAULT_IMAP_HOST if default_gmail else "")
         self._imap_port = _esecret_int("EMAIL_IMAP_PORT", 993)
         self._imap_security = _normalize_security(setting("EMAIL_IMAP_SECURITY", "imap_security"))
         self._imap_tls_verify = tls_verify("EMAIL_IMAP_TLS_VERIFY", "imap_tls_verify")
-        self._smtp_host = setting("EMAIL_SMTP_HOST", "smtp_host").strip()
+        self._smtp_host = setting("EMAIL_SMTP_HOST", "smtp_host").strip() or (_GMAIL_DEFAULT_SMTP_HOST if default_gmail else "")
         self._smtp_port = _esecret_int("EMAIL_SMTP_PORT", 587)
         self._smtp_security = _normalize_security(setting("EMAIL_SMTP_SECURITY", "smtp_security"), default="tls" if self._smtp_port == 465 else "starttls")
         self._smtp_tls_verify = tls_verify("EMAIL_SMTP_TLS_VERIFY", "smtp_tls_verify")
         self._poll_interval = _esecret_int("EMAIL_POLL_INTERVAL", 15)
+        self._use_idle = _esecret_bool("EMAIL_USE_IDLE", is_truthy_value(extra.get("use_idle"), default=self._is_xoauth2))
+        raw_idle_timeout = _esecret_int("EMAIL_IDLE_TIMEOUT", int(extra.get("idle_timeout", _DEFAULT_IDLE_TIMEOUT) or _DEFAULT_IDLE_TIMEOUT))
+        self._idle_timeout = max(1, min(raw_idle_timeout, _MAX_IDLE_TIMEOUT))
+        self._egress_proxy_url = resolve_egress_proxy_url(
+            proxy_url=setting("EMAIL_PROXY_URL", "proxy_url"),
+            egress_slot=setting("EMAIL_EGRESS_SLOT", "egress_slot"),
+            concord_host=setting("XMUSE_CONCORD_HOST", "concord_host"),
+        )
+        self._token_proxy_url = setting("XMUSE_TOKEN_PROXY_URL", "token_proxy_url").strip() or None
         self._skip_attachments = extra.get("skip_attachments", False)  # platforms.email.skip_attachments
         # Require an authenticated From: domain (SPF/DKIM/DMARC) before trusting it for authorization
         # (GHSA-rxqh-5572-8m77). Default ON; opt out via require_authenticated_sender: false / EMAIL_TRUST_FROM_HEADER=true.
@@ -507,7 +542,11 @@ class EmailAdapter(BasePlatformAdapter):
             self._require_authenticated_sender = not _esecret_bool("EMAIL_TRUST_FROM_HEADER", False)
         # Pin Authentication-Results to the operator's receiving MTA. With sender auth on, an absent pin fails
         # closed for EVERY sender rather than trusting a sender-supplied result header; connect() warns once per account.
-        self._authserv_id = (extra.get("authserv_id", "") or _get_secret("EMAIL_AUTHSERV_ID", "")).strip().lower()
+        self._authserv_id = (
+            extra.get("authserv_id", "")
+            or _get_secret("EMAIL_AUTHSERV_ID", "")
+            or (_GMAIL_DEFAULT_AUTHSERV_ID if default_gmail else "")
+        ).strip().lower()
         self._seen_uids: set = set()
         self._seen_uids_max: int = 2000   # cap to prevent unbounded memory growth
         self._poll_task: Optional[asyncio.Task] = None
@@ -529,30 +568,58 @@ class EmailAdapter(BasePlatformAdapter):
         except (ValueError, TypeError):
             self._seen_uids = set(list(self._seen_uids)[-self._seen_uids_max // 2:])
 
+    def _fetch_oauth_token(self, action: str, *, is_cron: bool = False) -> str:
+        """Fetch a short-lived OAuth2 access token from xmuse-token-proxy for *action*."""
+        tok = fetch_vault_access_token(
+            card_id=self._vault_card_id,
+            action=action,
+            egress_proxy_url=self._egress_proxy_url,
+            is_cron=is_cron,
+            token_proxy_url=self._token_proxy_url,
+        )
+        return tok.access_token
+
     def _connect_imap(self) -> imaplib.IMAP4:
-        """Create an IMAP connection using implicit TLS, STARTTLS, or plaintext."""
+        """Create an IMAP connection using implicit TLS, STARTTLS, or plaintext (via proxy tunnel if configured)."""
+        ctx = _tls_context(self._imap_tls_verify, self._imap_host)
+        if self._egress_proxy_url:
+            if self._imap_security == "tls":
+                return ProxiedIMAP4_SSL(self._imap_host, self._imap_port, proxy_url=self._egress_proxy_url, timeout=30, ssl_context=ctx)
+            imap: imaplib.IMAP4 = ProxiedIMAP4(self._imap_host, self._imap_port, proxy_url=self._egress_proxy_url, timeout=30)
+            if self._imap_security == "starttls":
+                try:
+                    imap.starttls(ssl_context=ctx)
+                except Exception:
+                    _close_imap(imap)
+                    raise
+            return imap
         if self._imap_security == "tls":
-            return imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=30, ssl_context=_tls_context(self._imap_tls_verify, self._imap_host))
+            return imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=30, ssl_context=ctx)
         imap = imaplib.IMAP4(self._imap_host, self._imap_port, timeout=30)
         if self._imap_security == "starttls":
             try:
-                imap.starttls(ssl_context=_tls_context(self._imap_tls_verify, self._imap_host))
+                imap.starttls(ssl_context=ctx)
             except Exception:
                 _close_imap(imap)
                 raise
         return imap
 
+    def _authenticate_imap(self, imap: imaplib.IMAP4, *, action: str = "gmail_imap_sync", access_token: Optional[str] = None) -> None:
+        """Authenticate an IMAP handle using XOAUTH2 (Vault) or password login."""
+        if self._is_xoauth2:
+            token = access_token if access_token is not None else self._fetch_oauth_token(action)
+            authenticate_imap_xoauth2(imap, self._address, token)
+        else:
+            imap.login(self._address, self._password)
+
     @contextmanager
-    def _inbox(self):
+    def _inbox(self, *, action: str = "gmail_imap_sync"):
         """Logged-in IMAP handle on INBOX; always ``_close_imap``-ed on exit (a login/select failure used to leak one fd per reconnect)."""
-        # Test IMAP connection. The handle is closed in ``finally`` — before this, a failure in
-        # login/select/search left the TCP socket open with no owner, leaking one fd per connect attempt.
-        # Under the gateway's reconnect watcher (fresh adapter instance per retry) against an
-        # unreachable/proxied host this grew monotonically until fd exhaustion on macOS's 256 soft limit
-        # (#79889).
+        # Fail closed BEFORE opening any IMAP socket if Vault approval/token fetch fails.
+        token = self._fetch_oauth_token(action) if self._is_xoauth2 else None
         imap = self._connect_imap()
         try:
-            imap.login(self._address, self._password)
+            self._authenticate_imap(imap, action=action, access_token=token)
             _send_imap_id(imap)
             imap.select("INBOX")
             yield imap
@@ -564,12 +631,25 @@ class EmailAdapter(BasePlatformAdapter):
         hang until the socket timeout, so connection-level failures retry through an IPv4-only socket path (no global
         resolver mutation); TLS verification errors are not retried."""
         host, port, security, ctx = self._smtp_host, self._smtp_port, self._smtp_security, _tls_context(self._smtp_tls_verify, self._smtp_host)
+        if self._egress_proxy_url:
+            return _open_smtp(
+                host, port, security, ctx, ProxiedSMTP, ProxiedSMTP_SSL,
+                timeout=SMTP_CONNECT_TIMEOUT, proxy_url=self._egress_proxy_url,
+            )
         try:
             return _open_smtp(host, port, security, ctx, smtplib.SMTP, smtplib.SMTP_SSL, timeout=SMTP_CONNECT_TIMEOUT)
         except (TimeoutError, ConnectionError, OSError) as exc:
             if isinstance(exc, ssl.SSLError):
                 raise
             return _open_smtp(host, port, security, ctx, _IPv4SMTP, _IPv4SMTP_SSL, timeout=SMTP_CONNECT_TIMEOUT)
+
+    def _authenticate_smtp(self, smtp: smtplib.SMTP, *, action: str = "gmail_send_email", access_token: Optional[str] = None) -> None:
+        """Authenticate an SMTP handle using XOAUTH2 (Vault) or password login."""
+        if self._is_xoauth2:
+            token = access_token if access_token is not None else self._fetch_oauth_token(action)
+            authenticate_smtp_xoauth2(smtp, self._address, token)
+        else:
+            smtp.login(self._address, self._password)
 
     def _fail(self, log_fmt: str, err: object, code: str, detail: str, *, retryable: bool) -> bool:
         """Log *err*, record a fatal error for the gateway's reconnect machinery, return False."""
@@ -595,6 +675,9 @@ class EmailAdapter(BasePlatformAdapter):
                 logger.info(passed, len(self._seen_uids))
             self._seen_uids_snapshot[self._address] = set(self._seen_uids)
             return True
+        except VaultTokenError as e:
+            return self._fail("[Email] IMAP Vault token failed: %s", e, e.error_code,
+                              f"IMAP Vault OAuth2 token acquisition failed: {e}", retryable=e.retryable)
         except Exception as e:
             # Always set an explicit fatal code, else the gateway treats every failure as transient with zero
             # owner signal. retryable=True because imaplib raises the same generic IMAP4.error for bad credentials
@@ -604,6 +687,24 @@ class EmailAdapter(BasePlatformAdapter):
 
     def _probe_smtp(self) -> bool:
         """SMTP connect + login test. Sets a fatal error and returns False on failure."""
+        if self._is_xoauth2:
+            # Avoid triggering a gmail_send_email approval prompt during startup probe;
+            # verify SMTP transport/TLS reachability only (send paths acquire gmail_send_email on demand).
+            try:
+                smtp = self._connect_smtp()
+                try:
+                    smtp.ehlo_or_helo_if_needed()
+                    EmailAdapter._smtp_auth_streak.pop(self._address, None)
+                finally:
+                    try:
+                        smtp.quit()
+                    except Exception:  # health: allow BLE001 -- preserve probe result; QUIT teardown error must not mask verdict
+                        logger.debug("[Email] SMTP QUIT after probe failed", exc_info=True)
+                logger.info("[Email] SMTP connection test passed (xoauth2 transport probe).")
+                return True
+            except Exception as e:
+                return self._fail("[Email] SMTP connection failed: %s", e, "email_smtp_connect_error",
+                                  f"SMTP connection to {self._smtp_host} failed: {e}", retryable=True)
         try:
             smtp = self._connect_smtp()
             try:
@@ -644,7 +745,20 @@ class EmailAdapter(BasePlatformAdapter):
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to the IMAP server and start polling for new messages."""
         # Validate up front so a missing host is an actionable config error, not IMAP4_SSL("") raising ``[Errno 8]``.
-        required = (("EMAIL_ADDRESS", self._address), ("EMAIL_PASSWORD", self._password), ("EMAIL_IMAP_HOST", self._imap_host), ("EMAIL_SMTP_HOST", self._smtp_host))
+        if self._is_xoauth2:
+            required = (
+                ("EMAIL_ADDRESS", self._address),
+                ("EMAIL_VAULT_CARD_ID", self._vault_card_id),
+                ("EMAIL_IMAP_HOST", self._imap_host),
+                ("EMAIL_SMTP_HOST", self._smtp_host),
+            )
+        else:
+            required = (
+                ("EMAIL_ADDRESS", self._address),
+                ("EMAIL_PASSWORD", self._password),
+                ("EMAIL_IMAP_HOST", self._imap_host),
+                ("EMAIL_SMTP_HOST", self._smtp_host),
+            )
         if missing := [name for name, value in required if not value]:
             message = f"Not configured — missing {', '.join(missing)}. Set it via `hermes gateway setup` (env) or platforms.email in config.yaml."
             # Non-retryable: a blank-but-present env var used to drive an indefinite retry loop that leaked until OOM.
@@ -667,10 +781,127 @@ class EmailAdapter(BasePlatformAdapter):
         self._poll_task = None
         logger.info("[Email] Disconnected.")
 
+    @staticmethod
+    def _supports_idle(imap: imaplib.IMAP4) -> bool:
+        """True when the IMAP server advertises RFC 2177 IDLE capability."""
+        caps = getattr(imap, "capabilities", ()) or ()
+        return any(str(c).upper() == "IDLE" for c in caps)
+
+    def _imap_idle_wait_once(self, imap: imaplib.IMAP4, timeout: float) -> str:
+        """Run one RFC 2177 IDLE cycle on *imap*, sending DONE on EXISTS/RECENT, timeout, or stop.
+
+        Returns ``"event"`` (EXISTS/RECENT arrived), ``"timeout"`` (re-enter IDLE), or ``"stopped"``.
+        """
+        tag = imap._new_tag()
+        imap.send(tag + b" IDLE\r\n")
+        # Server must acknowledge IDLE with '+' continuation line.
+        cont = imap.readline()
+        if not cont:
+            raise imaplib.IMAP4.abort("IMAP IDLE closed before continuation")
+        if not cont.startswith(b"+"):
+            raise imaplib.IMAP4.error(f"IMAP IDLE rejected: {cont.decode('utf-8', errors='replace').strip()}")
+
+        got_event = False
+        deadline = time.monotonic() + min(timeout, _MAX_IDLE_TIMEOUT)
+        sock = imap.socket()
+        try:
+            while self._running:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                slice_wait = min(remaining, 1.0)
+                if sock is not None and hasattr(sock, "fileno"):
+                    ready, _, _ = select.select([sock], [], [], slice_wait)
+                    if not ready:
+                        continue
+                line = imap.readline()
+                if not line:
+                    raise imaplib.IMAP4.abort("IMAP IDLE connection closed by server")
+                upper = line.upper()
+                if b" EXISTS" in upper or b" RECENT" in upper:
+                    got_event = True
+                    break
+                if upper.startswith(b"* BYE"):
+                    raise imaplib.IMAP4.abort(line.decode("utf-8", errors="replace").strip())
+        finally:
+            # Always exit IDLE cleanly with DONE and consume the tagged completion line.
+            imap.send(b"DONE\r\n")
+            while True:
+                resp = imap.readline()
+                if not resp:
+                    raise imaplib.IMAP4.abort("IMAP IDLE closed while awaiting DONE response")
+                upper = resp.upper()
+                if b" EXISTS" in upper or b" RECENT" in upper:
+                    got_event = True
+                if resp.startswith(tag):
+                    break
+        if got_event:
+            return "event"
+        return "stopped" if not self._running else "timeout"
+
+    def _idle_cycle_blocking(
+        self,
+        preauthorize: Callable[[dict[str, Any]], bool],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Maintain one persistent IMAP IDLE connection; returns ``(messages, supports_idle)``."""
+        with self._inbox(action="gmail_imap_sync") as imap:
+            if not self._supports_idle(imap):
+                return self._fetch_unseen_from_imap(imap, preauthorize), False
+            # Drain any mail that arrived between connect/previous cycle and IDLE entry.
+            initial = self._fetch_unseen_from_imap(imap, preauthorize)
+            if initial or not self._running:
+                return initial, True
+            while self._running:
+                outcome = self._imap_idle_wait_once(imap, self._idle_timeout)
+                if outcome == "stopped":
+                    return [], True
+                if outcome == "event":
+                    return self._fetch_unseen_from_imap(imap, preauthorize), True
+                # outcome == "timeout": re-enter IDLE before Gmail's 29-minute disconnect window.
+        return [], True
+
     async def _poll_loop(self) -> None:
-        """Poll IMAP for new messages at regular intervals."""
+        """Receive IMAP mail via RFC 2177 IDLE when enabled and supported, falling back to polling."""
+        idle_supported = True
         while self._running:
             try:
+                if self._use_idle and idle_supported:
+                    loop = asyncio.get_running_loop()
+
+                    async def authorize_on_loop(msg_data: dict[str, Any]) -> bool:
+                        return self._sender_accepted(msg_data["sender_addr"], msg_data)
+
+                    def gate(candidate: dict[str, Any]) -> bool:
+                        fut = safe_schedule_threadsafe(
+                            authorize_on_loop(candidate), loop, logger=logger,
+                            log_message="[Email] Could not schedule sender authorization",
+                        )
+                        return fut is not None and fut.result()
+
+                    try:
+                        messages, supports_idle = await asyncio.to_thread(self._idle_cycle_blocking, gate)
+                    except VaultTokenError as exc:
+                        logger.error("[Email] IDLE Vault token failed: %s", exc)
+                        self._set_fatal_error(exc.error_code, str(exc), retryable=exc.retryable)
+                        await self._notify_fatal_error()
+                        if not exc.retryable:
+                            break
+                        await asyncio.sleep(self._poll_interval)
+                        continue
+                    except Exception as exc:
+                        logger.warning("[Email] IMAP IDLE disconnected, falling back to poll/reconnect: %s", exc)
+                        await self._check_inbox()
+                        await asyncio.sleep(self._poll_interval)
+                        continue
+
+                    for msg_data in messages:
+                        await self._dispatch_message(msg_data)
+                    if not supports_idle:
+                        logger.info("[Email] Server does not advertise IMAP IDLE; falling back to polling")
+                        idle_supported = False
+                        await asyncio.sleep(self._poll_interval)
+                    continue
+
                 await self._check_inbox()
             except asyncio.CancelledError:
                 break
@@ -714,51 +945,67 @@ class EmailAdapter(BasePlatformAdapter):
         if status != "OK":
             logger.warning("[Email] Could not mark rejected UID %s seen", uid)
 
+    def _fetch_unseen_from_imap(
+        self,
+        imap: imaplib.IMAP4,
+        preauthorize: Callable[[dict[str, Any]], bool],
+        results: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch unseen messages from an already-selected IMAP handle.
+
+        Appends into *results* as each message is parsed so a mid-batch connection
+        drop still lets the caller dispatch already-fetched messages (#80032).
+        """
+        out = results if results is not None else []
+        status, data = imap.uid("search", None, "UNSEEN")
+        for uid in (data[0].split() if status == "OK" and data and data[0] else []):
+            if uid in self._seen_uids:
+                continue
+            header_status, header_data = imap.uid("fetch", uid, _PREAUTH_FETCH)
+            if header_status != "OK":
+                continue
+            raw_headers = _imap_payload(header_data)
+            if raw_headers is None or len(raw_headers) > _MAX_PREAUTH_HEADER_BYTES:
+                logger.warning("[Email] Unusable pre-authorization headers for UID %s, skipping", uid)
+                self._mark_uid_consumed(imap, uid)
+                continue
+            try:
+                candidate = self._parse_fetched_headers(uid, raw_headers)
+                accepted = candidate is not None and preauthorize(candidate)
+            except Exception as auth_exc:
+                logger.error("[Email] Failed to authorize message UID %s, skipping: %s", uid, auth_exc)
+                accepted = False
+            if not accepted:
+                self._mark_uid_consumed(imap, uid)
+                continue
+            status, msg_data = imap.uid("fetch", uid, "(RFC822)")
+            if status != "OK":
+                continue  # transient per-UID refusal: leave unseen so the next poll retries
+            # Mark seen once a response arrived (even malformed) so garbage is skipped once, not retried forever —
+            # but NOT before the fetch: a connection failure must leave the rest of the batch eligible for the next poll.
+            self._seen_uids.add(uid)
+            self._trim_seen_uids()
+            if (raw_email := _imap_payload(msg_data)) is None:
+                logger.warning("[Email] Unexpected IMAP response structure for UID %s, skipping", uid)
+                continue
+            # One poison message (unparseable headers, pathological attachment, DNS hiccup) must not abort the batch or force a reconnect.
+            try:
+                # See #80032.
+                parsed = self._parse_fetched_message(uid, raw_email)
+            except Exception as parse_exc:
+                logger.error("[Email] Failed to process message UID %s, skipping: %s", uid, parse_exc)
+                continue
+            if parsed is not None:
+                out.append(parsed)
+        self._seen_uids_snapshot[self._address] = set(self._seen_uids)
+        return out
+
     def _fetch_new_messages(self, preauthorize: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
         """Fetch unseen messages; bounded headers pass *preauthorize* before RFC822 is requested."""
-        results = []
+        results: list[dict[str, Any]] = []
         try:
             with self._inbox() as imap:
-                status, data = imap.uid("search", None, "UNSEEN")
-                for uid in (data[0].split() if status == "OK" and data and data[0] else []):
-                    if uid in self._seen_uids:
-                        continue
-                    header_status, header_data = imap.uid("fetch", uid, _PREAUTH_FETCH)
-                    if header_status != "OK":
-                        continue
-                    raw_headers = _imap_payload(header_data)
-                    if raw_headers is None or len(raw_headers) > _MAX_PREAUTH_HEADER_BYTES:
-                        logger.warning("[Email] Unusable pre-authorization headers for UID %s, skipping", uid)
-                        self._mark_uid_consumed(imap, uid)
-                        continue
-                    try:
-                        candidate = self._parse_fetched_headers(uid, raw_headers)
-                        accepted = candidate is not None and preauthorize(candidate)
-                    except Exception as auth_exc:
-                        logger.error("[Email] Failed to authorize message UID %s, skipping: %s", uid, auth_exc)
-                        accepted = False
-                    if not accepted:
-                        self._mark_uid_consumed(imap, uid)
-                        continue
-                    status, msg_data = imap.uid("fetch", uid, "(RFC822)")
-                    if status != "OK":
-                        continue  # transient per-UID refusal: leave unseen so the next poll retries
-                    # Mark seen once a response arrived (even malformed) so garbage is skipped once, not retried forever —
-                    # but NOT before the fetch: a connection failure must leave the rest of the batch eligible for the next poll.
-                    self._seen_uids.add(uid)
-                    self._trim_seen_uids()
-                    if (raw_email := _imap_payload(msg_data)) is None:
-                        logger.warning("[Email] Unexpected IMAP response structure for UID %s, skipping", uid)
-                        continue
-                    # One poison message (unparseable headers, pathological attachment, DNS hiccup) must not abort the batch or force a reconnect.
-                    try:
-                        # See #80032.
-                        parsed = self._parse_fetched_message(uid, raw_email)
-                    except Exception as parse_exc:
-                        logger.error("[Email] Failed to process message UID %s, skipping: %s", uid, parse_exc)
-                        continue
-                    if parsed is not None:
-                        results.append(parsed)
+                self._fetch_unseen_from_imap(imap, preauthorize, results)
         except Exception as e:
             # _close_imap guarantees the socket dies even when logout() raises IMAP4.abort on a broken
             # connection (#79889).
@@ -888,9 +1135,13 @@ class EmailAdapter(BasePlatformAdapter):
         """Run a blocking SMTP sender in the executor; wrap its Message-ID in a SendResult."""
         try:
             return SendResult(success=True, message_id=await asyncio.get_running_loop().run_in_executor(None, fn, *args))
-        except Exception as e:
+        except VaultTokenError as e:
             logger.error(log_fmt, *log_args, e)
-            return SendResult(success=False, error=str(e))
+            return SendResult(success=False, error=f"{e.error_code}: {e}")
+        except Exception as e:
+            safe_e = _redact_secret(e, (self._password,))
+            logger.error(log_fmt, *log_args, safe_e)
+            return SendResult(success=False, error=safe_e)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send an email reply to the given address."""
@@ -919,15 +1170,42 @@ class EmailAdapter(BasePlatformAdapter):
 
     def _smtp_send(self, msg: MIMEMultipart) -> None:
         """Login, send, and always release the SMTP connection (quit, else close)."""
+        # Fail closed BEFORE opening any SMTP socket when Vault approval/token fetch fails.
+        token = self._fetch_oauth_token("gmail_send_email") if self._is_xoauth2 else None
         smtp = self._connect_smtp()
         try:
-            smtp.login(self._address, self._password)
+            self._authenticate_smtp(smtp, action="gmail_send_email", access_token=token)
             smtp.send_message(msg)
         finally:
             try:
                 smtp.quit()
             except Exception:
                 smtp.close()
+
+    def _delete_message_blocking(self, uid: str | bytes) -> None:
+        """Delete one email by IMAP UID after Vault approval (action=gmail_delete_email)."""
+        uid_arg = uid.decode("ascii") if isinstance(uid, (bytes, bytearray)) else str(uid).strip()
+        if not uid_arg:
+            raise ValueError("IMAP UID is required to delete a message")
+        with self._inbox(action="gmail_delete_email") as imap:
+            status, _ = imap.uid("store", uid_arg, "+FLAGS.SILENT", r"(\Deleted)")
+            if status != "OK":
+                raise imaplib.IMAP4.error(f"IMAP STORE \\Deleted failed for UID {uid_arg}: {status}")
+            expunge_status, _ = imap.expunge()
+            if expunge_status != "OK":
+                raise imaplib.IMAP4.error(f"IMAP EXPUNGE failed for UID {uid_arg}: {expunge_status}")
+
+    async def delete_message(self, uid: str | bytes) -> SendResult:
+        """Delete an email by UID; requires Vault approval (gmail_delete_email) in xoauth2 mode."""
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, self._delete_message_blocking, uid)
+            return SendResult(success=True, message_id=uid.decode("ascii") if isinstance(uid, (bytes, bytearray)) else str(uid))
+        except VaultTokenError as exc:
+            logger.error("[Email] Delete denied/failed for UID %s: %s", uid, exc)
+            return SendResult(success=False, error=f"{exc.error_code}: {exc}")
+        except Exception as exc:
+            logger.error("[Email] Delete failed for UID %s: %s", uid, exc)
+            return SendResult(success=False, error=str(exc))
 
     def _send_email(self, to_addr: str, body: str, reply_to_msg_id: Optional[str] = None) -> str:
         """Send an email via SMTP. Runs in executor thread."""
@@ -977,6 +1255,9 @@ class EmailAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="no valid images in batch")
         try:
             message_id = await asyncio.get_running_loop().run_in_executor(None, self._send_email_with_attachments, chat_id, "\n\n".join(body_parts), local_paths)
+        except VaultTokenError as e:
+            logger.error("[Email] Multi-image send blocked by Vault: %s", e)
+            return SendResult(success=False, error=f"{e.error_code}: {e}")
         except Exception as e:
             logger.error("[Email] Multi-image send failed, falling back: %s", e, exc_info=True)
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
@@ -1009,27 +1290,70 @@ class EmailAdapter(BasePlatformAdapter):
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
     """Out-of-process Email delivery via SMTP (one-shot); standalone_sender_fn contract."""
     extra = getattr(pconfig, "extra", {}) or {}
-    address, password = extra.get("address") or _get_secret("EMAIL_ADDRESS", ""), _get_secret("EMAIL_PASSWORD", "")
-    smtp_host, smtp_port = extra.get("smtp_host") or _get_secret("EMAIL_SMTP_HOST", ""), _esecret_int("EMAIL_SMTP_PORT", 587)
+    address = (extra.get("address") or _get_secret("EMAIL_ADDRESS", "")).strip()
+    auth_mode = (str(_get_secret("EMAIL_AUTH_MODE", "") or extra.get("auth_mode") or "password")).strip().lower()
+    is_xoauth2 = auth_mode == "xoauth2"
+    vault_card_id = (str(_get_secret("EMAIL_VAULT_CARD_ID", "") or extra.get("vault_card_id") or "")).strip()
+    password = _get_secret("EMAIL_PASSWORD", "")
+    default_smtp_host = _GMAIL_DEFAULT_SMTP_HOST if (is_xoauth2 and vault_card_id) else ""
+    smtp_host = (extra.get("smtp_host") or _get_secret("EMAIL_SMTP_HOST", "") or default_smtp_host).strip()
+    smtp_port = _esecret_int("EMAIL_SMTP_PORT", 587)
     smtp_security = _normalize_security(_get_secret("EMAIL_SMTP_SECURITY", "") or extra.get("smtp_security"), default="tls" if smtp_port == 465 else "starttls")
     smtp_tls_verify = _esecret_bool("EMAIL_SMTP_TLS_VERIFY", is_truthy_value(extra.get("smtp_tls_verify"), default=True))
-    if not all([address, password, smtp_host]):
+    if is_xoauth2:
+        if not all([address, vault_card_id, smtp_host]):
+            return send_error("Email not configured (EMAIL_ADDRESS, EMAIL_VAULT_CARD_ID, EMAIL_SMTP_HOST required)")
+    elif not all([address, password, smtp_host]):
         return send_error("Email not configured (EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_SMTP_HOST required)")
     try:
+        egress_proxy_url = resolve_egress_proxy_url(
+            proxy_url=_get_secret("EMAIL_PROXY_URL", "") or extra.get("proxy_url"),
+            egress_slot=_get_secret("EMAIL_EGRESS_SLOT", "") or extra.get("egress_slot"),
+            concord_host=_get_secret("XMUSE_CONCORD_HOST", "") or extra.get("concord_host"),
+        )
+        token: Optional[str] = None
+        if is_xoauth2:
+            token_proxy_url = (_get_secret("XMUSE_TOKEN_PROXY_URL", "") or extra.get("token_proxy_url") or "").strip() or None
+            token = fetch_vault_access_token(
+                card_id=vault_card_id,
+                action="gmail_send_email",
+                egress_proxy_url=egress_proxy_url,
+                token_proxy_url=token_proxy_url,
+            ).access_token
         msg = MIMEText(message, "plain", "utf-8")
         for key, value in (("From", address), ("To", chat_id), ("Subject", t("platform.email.standalone_subject")), ("Date", formatdate(localtime=True))):
             msg[key] = value
-        server = _open_smtp(smtp_host, smtp_port, smtp_security, _tls_context(smtp_tls_verify, smtp_host), smtplib.SMTP, smtplib.SMTP_SSL)
-        server.login(address, password)
-        server.send_message(msg)
-        server.quit()
+        ctx = _tls_context(smtp_tls_verify, smtp_host)
+        if egress_proxy_url:
+            server = _open_smtp(smtp_host, smtp_port, smtp_security, ctx, ProxiedSMTP, ProxiedSMTP_SSL, proxy_url=egress_proxy_url)
+        else:
+            server = _open_smtp(smtp_host, smtp_port, smtp_security, ctx, smtplib.SMTP, smtplib.SMTP_SSL)
+        try:
+            if is_xoauth2:
+                authenticate_smtp_xoauth2(server, address, token or "")
+            else:
+                server.login(address, password)
+            server.send_message(msg)
+        finally:
+            try:
+                server.quit()
+            except Exception:
+                server.close()
         return {"success": True, "platform": "email", "chat_id": chat_id}
-    except Exception as e:
+    except VaultTokenError as e:
+        err_msg = f"Email send blocked by Vault ({e.error_code}): {e}"
         try:
             from gateway.outbound.send import _error as _e
-            return _e(f"Email send failed: {e}")
+            return _e(err_msg)
         except Exception:
-            return send_error(f"Email send failed: {e}")
+            return send_error(err_msg)
+    except Exception as e:
+        safe_err = _redact_secret(e, (password,))
+        try:
+            from gateway.outbound.send import _error as _e
+            return _e(f"Email send failed: {safe_err}")
+        except Exception:
+            return send_error(f"Email send failed: {safe_err}")
 
 
 def _is_connected(config) -> bool:
