@@ -305,11 +305,17 @@ class TestEmailAdapterXoauth2AndApproval(unittest.TestCase):
             ) as mock_fetch,
             patch.object(adapter, "_connect_imap") as mock_connect_imap,
         ):
-            denied = asyncio.run(adapter.delete_message("42"))
+            denied = asyncio.run(adapter.delete_email("42"))
         self.assertFalse(denied.success)
         self.assertIn("vault_approval_denied", denied.error or "")
         mock_connect_imap.assert_not_called()
         self.assertEqual(mock_fetch.call_args.kwargs["action"], "gmail_delete_email")
+
+        # BasePlatformAdapter.delete_message(chat_id, message_id) contract returns bool
+        # and ignores non-UID Message-ID strings without touching IMAP.
+        with patch.object(adapter, "_connect_imap") as mock_connect_non_uid:
+            self.assertFalse(asyncio.run(adapter.delete_message(chat_id="bob@example.com", message_id="<hermes-1@gmail.com>")))
+        mock_connect_non_uid.assert_not_called()
 
         # Approved delete calls STORE \Deleted + EXPUNGE with XOAUTH2.
         fake_imap = MagicMock()
@@ -324,11 +330,13 @@ class TestEmailAdapterXoauth2AndApproval(unittest.TestCase):
             ),
             patch.object(adapter, "_connect_imap", return_value=fake_imap),
         ):
-            ok = asyncio.run(adapter.delete_message("42"))
+            ok = asyncio.run(adapter.delete_email("42"))
+            base_ok = asyncio.run(adapter.delete_message(chat_id="bob@example.com", message_id="42"))
         self.assertTrue(ok.success)
-        fake_imap.authenticate.assert_called_once()
+        self.assertTrue(base_ok)
+        self.assertEqual(fake_imap.authenticate.call_count, 2)
         fake_imap.uid.assert_called_with("store", "42", "+FLAGS.SILENT", r"(\Deleted)")
-        fake_imap.expunge.assert_called_once()
+        self.assertEqual(fake_imap.expunge.call_count, 2)
 
     def test_standalone_send_xoauth2_fail_closed_and_success(self) -> None:
         pconfig = PlatformConfig(

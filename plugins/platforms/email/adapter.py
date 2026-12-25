@@ -1195,8 +1195,8 @@ class EmailAdapter(BasePlatformAdapter):
             if expunge_status != "OK":
                 raise imaplib.IMAP4.error(f"IMAP EXPUNGE failed for UID {uid_arg}: {expunge_status}")
 
-    async def delete_message(self, uid: str | bytes) -> SendResult:
-        """Delete an email by UID; requires Vault approval (gmail_delete_email) in xoauth2 mode."""
+    async def delete_email(self, uid: str | bytes) -> SendResult:
+        """Delete an email by IMAP UID; requires Vault approval (gmail_delete_email) in xoauth2 mode."""
         try:
             await asyncio.get_running_loop().run_in_executor(None, self._delete_message_blocking, uid)
             return SendResult(success=True, message_id=uid.decode("ascii") if isinstance(uid, (bytes, bytearray)) else str(uid))
@@ -1206,6 +1206,14 @@ class EmailAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("[Email] Delete failed for UID %s: %s", uid, exc)
             return SendResult(success=False, error=str(exc))
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """BasePlatformAdapter.delete_message contract: delete by UID when given a numeric IMAP UID."""
+        uid = str(message_id or "").strip()
+        if not uid.isdigit():
+            return False
+        res = await self.delete_email(uid)
+        return bool(res.success)
 
     def _send_email(self, to_addr: str, body: str, reply_to_msg_id: Optional[str] = None) -> str:
         """Send an email via SMTP. Runs in executor thread."""
